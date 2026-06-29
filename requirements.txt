@@ -1,0 +1,6 @@
+pymupdf
+easyocr
+requests
+psycopg2-binary
+torch --index-url https://pytorch.org
+torchvision --index-url https://pytorch.org

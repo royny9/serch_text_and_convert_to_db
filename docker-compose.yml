@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  contract_parser:
+    build: .
+    container_name: target_contract_parser
+    # Включаем сетевой доступ к службам вашего хост-компьютера
+    network_mode: "host"
+    # Пробрасываем видеокарту RTX 3070 внутрь контейнера
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # Монтируем локальные папки, чтобы вы могли закидывать файлы на ПК, а контейнер их видел
+    volumes:
+      - ./input_documents:/app/input_documents
+      - ./processed_documents:/app/processed_documents

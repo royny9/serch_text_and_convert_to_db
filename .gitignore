@@ -1,0 +1,29 @@
+# Скрытые файлы графических настроек операционных систем
+.DS_Store
+Thumbs.db
+
+# Локальные файлы баз данных SQLite
+*.db
+*.db-journal
+*.sqlite3
+
+# Временные папки локальной очереди документов
+input_documents/
+processed_documents/
+
+# Автоматически генерируемый кэш компилятора Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Скрытые веса нейросетевых моделей EasyOCR и библиотек PyTorch
+.easyocr/
+.cache/
+torch_models/
+
+# Виртуальные окружения Python (если создавались локально)
+venv/
+.venv/
+env/
