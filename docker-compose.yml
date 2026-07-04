@@ -6,7 +6,7 @@ services:
     container_name: target_contract_parser
     # Включаем сетевой доступ к службам вашего хост-компьютера
     network_mode: "host"
-    # Пробрасываем видеокарту RTX 3070 внутрь контейнера
+    # Пробрасываем видеокарту внутрь контейнера
     deploy:
       resources:
         reservations:

@@ -1,6 +1,7 @@
 import time
 import json
 import re
+import sqlite3
 from pathlib import Path
 import shutil
 from ocr_layer import get_document_text
@@ -10,6 +11,7 @@ from database_layer import init_db, save_contract_to_db
 # Конфигурация директорий для пакетной обработки
 INPUT_DIR = Path("input_documents")
 PROCESSED_DIR = Path("processed_documents")
+DB_NAME = "contracts.db"
 
 def clean_and_format_phone(contacts_str: str) -> str:
     """
@@ -67,22 +69,40 @@ def extract_year_from_date(date_str: str) -> int:
     match = re.search(r'(20[2-3][0-9])', date_str)
     return int(match.group(1)) if match else None
 
+def fix_female_last_name(data: dict) -> dict:
+    """
+    Автоматически восстанавливает женские окончания фамилий (Волков -> Волкова),
+    если ИИ ошибся при приведении к именительному падежу.
+    """
+    last_name = data.get("last_name")
+    first_name = data.get("first_name")
+    patronymic = data.get("patronymic")
+
+    if not last_name or not first_name:
+        return data
+
+    is_female_by_patronymic = patronymic and str(patronymic).strip().lower().endswith("вна")
+    is_female_by_name = first_name and str(first_name).strip().lower().endswith(("а", "я", "ия"))
+
+    if is_female_by_patronymic or is_female_by_name:
+        if re.search(r'[бвгджзклмнпрстфхцчшщ]$', str(last_name).strip().lower()):
+            data["last_name"] = f"{str(last_name).strip()}а"
+            print(f"⚠️ Коррекция ФИО: Фамилия скорректирована на женскую форму: {data['last_name']}")
+            
+    return data
+
 def validate_and_filter_data(data: dict) -> dict:
     """
     Выполняет верификацию извлеченных сущностей на соответствие структурным маскам.
-    Аномальные или ошибочные значения принудительно заменяются на None (null).
     """
-    # Валидация серии паспорта РФ (строго 4 цифры)
     if data.get("passport_series"):
         if not re.match(r'^\d{4}$', str(data["passport_series"])):
             data["passport_series"] = None
 
-    # Валидация номера паспорта РФ (строго 6 цифр)
     if data.get("passport_number"):
         if not re.match(r'^\d{6}$', str(data["passport_number"])):
             data["passport_number"] = None
 
-    # Валидация кода специальности/направления подготовки (формат ХХ.ХХ.ХХ)
     if data.get("specialty_code"):
         clean_code = str(data["specialty_code"]).strip()
         if not re.match(r'^\d{2}\.\d{2}\.\d{2}$', clean_code):
@@ -90,7 +110,6 @@ def validate_and_filter_data(data: dict) -> dict:
         else:
             data["specialty_code"] = clean_code
 
-    # Валидация года начала обучения (число в диапазоне текущего десятилетия)
     if data.get("start_year"):
         try:
             year = int(data["start_year"])
@@ -99,15 +118,12 @@ def validate_and_filter_data(data: dict) -> dict:
         except (ValueError, TypeError):
             data["start_year"] = None
 
-    # Валидация номера телефона (блокировка склеенных банковских реквизитов)
     if data.get("phone"):
         phone_str = str(data["phone"])
         digits_count = len(re.sub(r'\D', '', phone_str))
-        # Фильтрация аномальной длины цифровой последовательности
         if digits_count > 11 or len(phone_str) > 22:
             data["phone"] = None
 
-    # Валидация текстовых полей ФИО на присутствие недопустимых символов
     fio_fields = ["last_name", "first_name", "patronymic"]
     for field in fio_fields:
         if data.get(field):
@@ -119,7 +135,6 @@ def validate_and_filter_data(data: dict) -> dict:
 def process_single_file(file_path: Path):
     """
     Выполняет полный цикл обработки одного документа.
-    Включает OCR-распознавание, извлечение сущностей, валидацию, фильтрацию аномалий и запись в БД.
     """
     print(f"Обработка файла: {file_path.name}")
     
@@ -130,9 +145,12 @@ def process_single_file(file_path: Path):
     print(f"Текстовый слой получен. Объем: {len(raw_text)} символов.")
     
     raw_json_string = parse_contract_text(raw_text)
-    contract_data = json.loads(raw_json_string)
     
-    # Первичная декомпозиция и нормализация данных
+    if isinstance(raw_json_string, dict):
+        contract_data = raw_json_string
+    else:
+        contract_data = json.loads(raw_json_string)
+    
     contacts_raw = contract_data.pop("contacts_raw", None)
     contract_data["phone"] = clean_and_format_phone(contacts_raw)
     contract_data["email"] = extract_email(contacts_raw)
@@ -145,12 +163,53 @@ def process_single_file(file_path: Path):
     contract_data["passport_series"] = series
     contract_data["passport_number"] = number
     
-    # Вторичная валидация и фильтрация деструктивных данных/аномалий распознавания
+    # Сохраняем адрес регистрации в структуре перед отправкой
+    address_registration = contract_data.get("address_registration")
+    
+    # Автоматическое исправление женских фамилий (Волков -> Волкова)
+    contract_data = fix_female_last_name(contract_data)
+    
     verified_data = validate_and_filter_data(contract_data)
     
-    # Запись верифицированных данных в базу данных
     save_contract_to_db(verified_data)
     print(f"Данные файла {file_path.name} успешно верифицированы и внесены в базу данных.")
+
+def print_last_inserted_results(count: int):
+    """
+    Извлекает и красиво форматирует последние добавленные записи из базы данных.
+    """
+    if count == 0:
+        return
+        
+    try:
+        with sqlite3.connect(DB_NAME) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            # Берем последние добавленные строки на основе переданного количества
+            cursor.execute(
+                "SELECT * FROM target_contracts ORDER BY id DESC LIMIT ?", 
+                (count,)
+            )
+            rows = cursor.fetchall()
+            
+            print("\n" + "📊 РЕЗУЛЬТАТЫ СЧИТЫВАНИЯ ИЗ БАЗЫ ДАННЫХ:")
+            for row in reversed(rows): # Чтобы выводились в хронологическом порядке
+                print(f"\n=== ДОГОВОР № {row['contract_number'] or '---'} (ID в базе: {row['id']}) ===")
+                print(f"  🔹 Дата договора   : {row['contract_date'] or '---'}")
+                print(f"  🔹 Год начала обуч.: {row['start_year'] or '---'}")
+                print(f"  🔹 Код спец.       : {row['specialty_code'] or '---'}")
+                print(f"  🔹 Название спец.  : {row['specialty_name'] or '---'}")
+                print(f"  🔹 Университет     : {row['university_name'] or '---'}")
+                print(f"  🔹 Студент (ФИО)   : {row['last_name'] or '---'} {row['first_name'] or '---'} {row['patronymic'] or '---'}")
+                print(f"  🔹 Дата рождения   : {row['birth_date'] or '---'}")
+                print(f"  🔹 Паспорт         : серия {row['passport_series'] or '---'} № {row['passport_number'] or '---'}")
+                print(f"  🔹 Телефон         : {row['phone'] or '---'}")
+                print(f"  🔹 Email           : {row['email'] or '---'}")
+                print(f"  🔹 Адрес регистр.  : {row['address_registration'] or '---'}")
+                print(f"  📅 Дата внесения   : {row['created_at']}")
+            print("-" * 50)
+    except Exception as e:
+        print(f"Не удалось отобразить результаты из базы данных: {e}")
 
 def main():
     print("Запуск конвейера пакетной обработки документов.")
@@ -195,6 +254,9 @@ def main():
     print(f"Успешно обработано файлов: {success_count}")
     print(f"Пропущено с ошибками: {error_count}")
     print(f"Время выполнения: {time.time() - start_time:.2f} сек.")
+    
+    # Печатаем результаты считывания только для успешно обработанных файлов
+    print_last_inserted_results(success_count)
 
 if __name__ == "__main__":
     main()
